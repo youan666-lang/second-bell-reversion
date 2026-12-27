@@ -1,141 +1,159 @@
-// Second Bell Reversion — deterministic paper bot for hourly Solana bars.
-// Paper money only; no real funds move.
+// Second Bell — an hourly-bars paper strategy built around one observation:
+// a coin that has fallen far below its own recent average, with sellers
+// already exhausted, tends to drift back toward that average. The bot
+// therefore buys deep, quiet dips and leaves as soon as the drift home
+// has paid for itself. Paper capital only; nothing real is ever traded.
 //
-// Idea: the first bell is the panic, the second is the price. When a name
-// sits more than 1.2 standard deviations under its 36-bar mean with RSI
-// already washed out under 45, the drop has usually overshot and the bot
-// buys the quiet. It sells when price returns near the mean with a small
-// profit banked, at +4.5%, at -4.5% under cost, or after 8 bars held.
-// At most three names, 12% of equity each, checked every two bars; late
-// in the window the entry line rises so the trade guardrail still clears.
+// Mechanics, in plain terms:
+//   * Each symbol keeps its last 36 hourly closes.
+//   * A dip counts when the newest close sits at least 1.2 standard
+//     deviations under the 36-bar average and the 14-bar RSI is under 45.
+//   * Up to three dips are held at once, each sized at 12% of equity.
+//   * A holding is sold when price is back near its average with a small
+//     gain banked, when it is up 4.5%, down 4.5%, or eight bars old.
+//   * Scans run every second bar. Late in the 72-bar window, if fewer
+//     than eight tickets have opened, the dip line rises to 0.35 standard
+//     deviations so the entry still clears the minimum-trades guardrail.
 
-import { BPS, runBars, type BarsState, type BuyInput, type OrderInput } from './vendor/makefun-bars.ts';
+import { BPS, runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, BuyInput, OrderInput } from './vendor/makefun-bars.ts';
 
-const WINDOW = 36;
-const CHECK_EVERY = 2;
-const HOLD = 3;
-const ENTRY_Z = -1.2;
-const LATE_Z = -0.35;
-const EXIT_Z = -0.1;
-const TAKE = 1.045;
-const STOP = 0.955;
-const MAX_HOLD_BARS = 8;
-const SLICE_BPS = 1200n; // 12% of equity per name
-const SLIPPAGE = 10_000; // wide bound: the entry line, not the fill, is the decision
+const LOOKBACK = 36;
+const SCAN_GAP = 2;
+const MAX_NAMES = 3;
+const DIP_LINE = -1.2;
+const LATE_DIP_LINE = -0.35;
+const HOME_LINE = -0.1;
+const PROFIT_EXIT = 1.045;
+const LOSS_EXIT = 0.955;
+const OLDEST_ALLOWED = 8;
+const WEIGHT_BPS = 1200n;
+const FILL_BOUND = 10_000; // generous: the dip line decides, the fill follows
 
-interface Track {
-  closes: number[];
-  boughtAtSeq: number;
-}
+type Ledger = { closes: number[]; openedAt: number };
 
-const tracks = new Map<string, Track>();
-let nextCheck = WINDOW;
-let entering: string[] | null = null;
-let opened = 0;
-let lastSeq = 0;
-let totalBars = 0;
+const ledger = new Map<string, Ledger>();
+let scanAt = LOOKBACK;
+let queued: string[] | null = null;
+let tickets = 0;
+let nowSeq = 0;
+let windowEnd = 0;
 
-function stats(symbol: string): { z: number; rsi: number } | null {
-  const t = tracks.get(symbol);
-  if (!t || t.closes.length < WINDOW) return null;
-  const slice = t.closes.slice(-WINDOW);
-  const now = slice[slice.length - 1];
-  if (!(now > 0)) return null;
-  const mean = slice.reduce((a, b) => a + b, 0) / WINDOW;
-  const variance = slice.reduce((a, b) => a + (b - mean) * (b - mean), 0) / WINDOW;
-  const sd = Math.sqrt(variance);
-  if (!(sd > 0) || !(mean > 0)) return null;
-  let gains = 0;
-  let losses = 0;
-  for (let i = slice.length - 14; i < slice.length; i++) {
-    const d = slice[i] - slice[i - 1];
-    if (d > 0) gains += d;
-    else losses -= d;
+function dipReading(symbol: string): { depth: number; rsi: number } | null {
+  const book = ledger.get(symbol);
+  if (!book || book.closes.length < LOOKBACK) return null;
+  const window = book.closes.slice(-LOOKBACK);
+  const latest = window[window.length - 1];
+  if (!(latest > 0)) return null;
+  let total = 0;
+  for (const price of window) total += price;
+  const average = total / LOOKBACK;
+  let squared = 0;
+  for (const price of window) squared += (price - average) ** 2;
+  const spread = Math.sqrt(squared / LOOKBACK);
+  if (!(spread > 0) || !(average > 0)) return null;
+  let upMoves = 0;
+  let downMoves = 0;
+  for (let i = window.length - 14; i < window.length; i++) {
+    const step = window[i] - window[i - 1];
+    if (step > 0) upMoves += step;
+    else downMoves -= step;
   }
-  const rsi = losses === 0 ? 100 : 100 - 100 / (1 + gains / losses);
-  return { z: (now - mean) / sd, rsi };
+  const rsi = downMoves === 0 ? 100 : 100 - 100 / (1 + upMoves / downMoves);
+  return { depth: (latest - average) / spread, rsi };
 }
 
-function wanted(state: BarsState): string[] {
-  const late = opened < 8 && lastSeq > totalBars - 56;
-  const line = late ? LATE_Z : ENTRY_Z;
-  const ranked: { symbol: string; z: number }[] = [];
-  for (const { symbol } of state.hello.symbols) {
-    if (state.positions.has(symbol)) continue;
-    const s = stats(symbol);
-    if (s && s.z < line && s.rsi < 45) ranked.push({ symbol, z: s.z });
+function dipCandidates(state: BarsState): string[] {
+  const runningLate = tickets < 8 && nowSeq > windowEnd - 56;
+  const requiredDepth = runningLate ? LATE_DIP_LINE : DIP_LINE;
+  const found: Array<{ symbol: string; depth: number }> = [];
+  for (const entry of state.hello.symbols) {
+    if (state.positions.has(entry.symbol)) continue;
+    const reading = dipReading(entry.symbol);
+    if (reading && reading.depth < requiredDepth && reading.rsi < 45) {
+      found.push({ symbol: entry.symbol, depth: reading.depth });
+    }
   }
-  ranked.sort((a, b) => a.z - b.z || (a.symbol < b.symbol ? -1 : 1));
-  const slots = Math.min(HOLD, state.hello.caps.max_open_positions, state.hello.caps.max_orders_per_bar);
-  return ranked.slice(0, Math.max(0, slots - state.positions.size)).map((r) => r.symbol);
+  found.sort((a, b) => a.depth - b.depth || a.symbol.localeCompare(b.symbol));
+  const capacity = Math.min(MAX_NAMES, state.hello.caps.max_open_positions, state.hello.caps.max_orders_per_bar);
+  return found.slice(0, Math.max(0, capacity - state.positions.size)).map((f) => f.symbol);
 }
 
-function buys(state: BarsState, symbols: readonly string[]): BuyInput[] {
+function placeBuys(state: BarsState, symbols: readonly string[]): BuyInput[] {
   const { caps, fees } = state.hello;
-  const coming = symbols.filter((s) => !state.positions.has(s) && state.close(s) !== null);
-  if (coming.length === 0) return [];
-  const even = state.cash / BigInt(coming.length);
-  const weightCap = BigInt(caps.max_weight_bps) < SLICE_BPS ? BigInt(caps.max_weight_bps) : SLICE_BPS;
-  const byWeight = (weightCap * state.equity) / BPS;
-  const buffered = (even * 98n) / 100n;
-  const slice = buffered < byWeight ? buffered : byWeight;
-  if (slice === 0n || slice < BigInt(fees.min_notional_quote_units)) return [];
-  opened += coming.length;
-  for (const s of coming) {
-    const t = tracks.get(s);
-    if (t) t.boughtAtSeq = lastSeq;
+  const reachable = symbols.filter((s) => !state.positions.has(s) && state.close(s) !== null);
+  if (reachable.length === 0) return [];
+  const cashShare = state.cash / BigInt(reachable.length);
+  const weightCap = BigInt(caps.max_weight_bps) < WEIGHT_BPS ? BigInt(caps.max_weight_bps) : WEIGHT_BPS;
+  const weightShare = (weightCap * state.equity) / BPS;
+  const cushioned = (cashShare * 98n) / 100n;
+  const amount = cushioned < weightShare ? cushioned : weightShare;
+  if (amount === 0n || amount < BigInt(fees.min_notional_quote_units)) return [];
+  tickets += reachable.length;
+  for (const symbol of reachable) {
+    const book = ledger.get(symbol);
+    if (book) book.openedAt = nowSeq;
   }
-  return coming.map((symbol) => ({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: SLIPPAGE }));
+  return reachable.map((symbol) => ({
+    side: 'buy' as const,
+    symbol,
+    notional_quote_units: amount,
+    max_slippage_bps: FILL_BOUND,
+  }));
 }
 
 await runBars({
   onHello(state) {
-    totalBars = state.warmupBars + 72;
-    nextCheck = Math.max(WINDOW, state.warmupBars);
-    for (const { symbol } of state.hello.symbols) tracks.set(symbol, { closes: [], boughtAtSeq: -1 });
+    windowEnd = state.warmupBars + 72;
+    scanAt = Math.max(LOOKBACK, state.warmupBars);
+    for (const entry of state.hello.symbols) {
+      ledger.set(entry.symbol, { closes: [], openedAt: -1 });
+    }
   },
   onBatch(state, batch) {
-    lastSeq = batch.seq;
+    nowSeq = batch.seq;
     for (const bar of batch.bars) {
-      const t = tracks.get(bar.symbol);
-      if (!t) continue;
+      const book = ledger.get(bar.symbol);
+      if (!book) continue;
       const close = Number(bar.c);
-      if (close > 0) t.closes.push(close);
+      if (close > 0) book.closes.push(close);
     }
     if (state.warmingUp) return [];
 
-    const exits: OrderInput[] = [];
-    for (const [symbol, p] of state.positions) {
+    const sellOrders: OrderInput[] = [];
+    for (const [symbol, holding] of state.positions) {
       const close = state.close(symbol);
-      const t = tracks.get(symbol);
-      if (close === null || p.qty === 0n || !t) continue;
-      const value = state.value(symbol, p.qty, close);
-      const ratio = p.cost > 0n ? Number(value) / Number(p.cost) : 1;
-      const s = stats(symbol);
-      const bellRung = s !== null && s.z > EXIT_Z && ratio > 1.005;
-      const held = t.boughtAtSeq >= 0 ? batch.seq - t.boughtAtSeq : 0;
-      if (ratio >= TAKE || ratio <= STOP || bellRung || held >= MAX_HOLD_BARS) {
-        exits.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: SLIPPAGE });
-        t.boughtAtSeq = -1;
+      const book = ledger.get(symbol);
+      if (close === null || holding.qty === 0n || !book) continue;
+      const marked = state.value(symbol, holding.qty, close);
+      const multiple = holding.cost > 0n ? Number(marked) / Number(holding.cost) : 1;
+      const reading = dipReading(symbol);
+      const driftedHome = reading !== null && reading.depth > HOME_LINE && multiple > 1.005;
+      const age = book.openedAt >= 0 ? batch.seq - book.openedAt : 0;
+      const shouldLeave =
+        multiple >= PROFIT_EXIT || multiple <= LOSS_EXIT || driftedHome || age >= OLDEST_ALLOWED;
+      if (shouldLeave) {
+        sellOrders.push({ side: 'sell', symbol, qty: holding.qty, max_slippage_bps: FILL_BOUND });
+        book.openedAt = -1;
       }
     }
-    if (exits.length > 0) {
-      entering = null;
-      return exits;
+    if (sellOrders.length > 0) {
+      queued = null;
+      return sellOrders;
     }
-    if (entering !== null) {
-      const orders = buys(state, entering);
-      entering = null;
+    if (queued !== null) {
+      const orders = placeBuys(state, queued);
+      queued = null;
       return orders;
     }
-    if (batch.seq < nextCheck) return [];
-    nextCheck = batch.seq + CHECK_EVERY;
-    if (totalBars > 0 && batch.seq > totalBars - 12) return [];
-    const want = wanted(state);
-    if (want.length === 0) return [];
-    entering = want;
-    return buys(state, want);
+    if (batch.seq < scanAt) return [];
+    scanAt = batch.seq + SCAN_GAP;
+    if (windowEnd > 0 && batch.seq > windowEnd - 12) return [];
+    const candidates = dipCandidates(state);
+    if (candidates.length === 0) return [];
+    queued = candidates;
+    return placeBuys(state, candidates);
   },
 });
 
-console.error(`second-bell-reversion finished after seq ${lastSeq}, opened ${opened}`);
+console.error(`second-bell finished at seq ${nowSeq} with ${tickets} tickets opened`);
