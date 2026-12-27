@@ -21,7 +21,7 @@ const TAKE = 1.045;
 const STOP = 0.955;
 const MAX_HOLD_BARS = 8;
 const SLICE_BPS = 1200n; // 12% of equity per name
-const SLIPPAGE = 10_000;
+const SLIPPAGE = 10_000; // wide bound: the entry line, not the fill, is the decision
 
 interface Track {
   closes: number[];
